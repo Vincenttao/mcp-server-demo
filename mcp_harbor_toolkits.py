@@ -30,6 +30,7 @@ FastMCP 服务器：vision-violation（随机演示版）
 from __future__ import annotations
 
 import argparse
+import logging
 import random
 from datetime import datetime, timedelta, timezone
 from typing import Literal
@@ -60,6 +61,8 @@ BERTH_SLOTS = [
 ]
 
 CONVEYORS = ["CV-01", "CV-07", "CV-13"]
+
+logger = logging.getLogger("harbor_toolkit")
 
 # -----------------------------------------------------------------------------
 # Pydantic 数据模型（用于 FastMCP 自动生成 Schema）
@@ -334,73 +337,128 @@ def create_server(host: str, port: int) -> FastMCP:
         host=host,
         port=port,
     )
+    logger.info("FastMCP server initialized name=%s host=%s port=%s", "harbor-toolkit", host, port)
 
     @server.tool(
         name="detect_violation",
         description=(
-            "对输入图片地址执行“违规作业视觉检测”演示。"
-            "可通过 return_boxes 控制是否返回伪造的目标框。"
+            "对单张图片执行“违规作业视觉检测”演示。输入必须为可公网访问的 HTTP(S)"
+            " 图片 URL，可通过 return_boxes 控制是否返回伪造的目标框坐标。返回值包含"
+            " UTC 时间戳、违规列表与中文总结。"
         ),
         structured_output=True,
     )
     def detect_violation(
-        image_url: AnyHttpUrl,
-        return_boxes: bool = False,
+        image_url: AnyHttpUrl = Field(
+            ...,
+            description="待检测图片的 HTTP/HTTPS 地址，需保证 Agent 可直接拉取。",
+        ),
+        return_boxes: bool = Field(
+            default=False,
+            description="为 True 时在每条违规记录中附加归一化目标框。",
+        ),
         scene: str | None = Field(
             default=None,
-            description="可选场景描述，仅影响 summary 文案（非必填）。",
+            description="可选场景描述，将写入 summary 以帮助人工复核。",
         ),
     ) -> DetectViolationResult:
+        logger.info(
+            "Tool detect_violation called image_url=%s return_boxes=%s scene=%s",
+            image_url,
+            return_boxes,
+            scene,
+        )
         return _build_result(str(image_url), scene, return_boxes)
 
     @server.tool(
         name="schedule_bulk_vessel",
-        description="输入到港时间、船舶、潮汐、天气信息，生成模拟泊位排程计划。",
+        description=(
+            "根据到港时间、船舶尺寸货重、潮汐与天气，生成散货泊位排程建议。返回值"
+            " 包含泊位窗口、配套资源和调度依据，供调度 Agent 决策或提示人工复核。"
+        ),
         structured_output=True,
     )
     def schedule_bulk_vessel(
-        arrival_time: str = Field(description="预期到港时间，ISO8601 字符串"),
-        vessel: VesselInfo = Field(description="船舶基本信息"),
-        tide: TideInfo = Field(description="潮汐信息"),
-        weather: WeatherSnapshot = Field(description="天气信息"),
+        arrival_time: str = Field(
+            description="预期到港时间，ISO8601 字符串，例如 2024-05-01T08:00:00Z。",
+        ),
+        vessel: VesselInfo = Field(
+            description="船舶基本信息：名称、长度、货种及估算货重。",
+        ),
+        tide: TideInfo = Field(
+            description="潮汐阶段与潮高，决定吃水裕度。",
+        ),
+        weather: WeatherSnapshot = Field(
+            description="现场天气快照，含风速、能见度和预警提示。",
+        ),
     ) -> BerthPlanResult:
+        logger.info(
+            "Tool schedule_bulk_vessel called arrival_time=%s vessel=%s tide=%s weather=%s",
+            arrival_time,
+            vessel.model_dump(),
+            tide.model_dump(),
+            weather.model_dump(),
+        )
         return _simulate_berth_plan(arrival_time, vessel, tide, weather)
 
     @server.tool(
         name="start_conveyor",
-        description="模拟皮带机启停，返回安全检查项、警示等信息。",
+        description=(
+            "模拟皮带机远程启停流程，返回标准安全检查清单、实时告警及最终状态。"
+            " 已预配置的示例 ID 包括 CV-01/CV-07/CV-13。"
+        ),
         structured_output=True,
     )
     def start_conveyor(
-        conveyor_id: str = Field(description="皮带机 ID"),
+        conveyor_id: str = Field(
+            description="目标皮带机 ID，示例：CV-01、CV-07、CV-13。",
+        ),
         operator: str | None = Field(
             default=None,
-            description="可选，记录远程或现场操作员姓名。",
+            description="可选：记录执行指令的远程/现场操作员姓名。",
         ),
         force_start: bool = Field(
             default=False,
-            description="若为 True，在存在告警时仍输出启动结果。",
+            description="True 表示在存在温升等告警时仍请求强制启动。",
         ),
     ) -> ConveyorStartResult:
+        logger.info(
+            "Tool start_conveyor called conveyor_id=%s operator=%s force_start=%s",
+            conveyor_id,
+            operator,
+            force_start,
+        )
         return _simulate_conveyor_start(conveyor_id, operator, force_start)
 
     @server.tool(
         name="inspect_conveyor_videos",
-        description="批量分析皮带机周边截图，判断是否存在违规迹象。",
+        description=(
+            "批量分析皮带机周边截图，逐张调用违规检测逻辑，并输出发现摘要与总体"
+            " 建议。可用于班前快速巡检或联控 Agent 的自动复核。"
+        ),
         structured_output=True,
     )
     def inspect_conveyor_videos(
         image_urls: list[AnyHttpUrl] = Field(
             min_length=1,
-            description="待检查图片地址列表，至少包含一张。",
+            description="待检查的 HTTP/HTTPS 图片地址列表，至少一张。",
         ),
     ) -> ConveyorVideoInspectionResult:
+        logger.info(
+            "Tool inspect_conveyor_videos called total_images=%s",
+            len(image_urls),
+        )
         return _simulate_video_checks(image_urls)
 
     return server
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+
     parser = argparse.ArgumentParser(description="vision-violation FastMCP server")
     parser.add_argument(
         "--transport",
@@ -420,6 +478,13 @@ def main() -> None:
     server = create_server(host=args.host, port=args.port)
     mount_path = args.mount_path if args.transport == "sse" else None
     try:
+        logger.info(
+            "Starting FastMCP server transport=%s host=%s port=%s mount_path=%s",
+            args.transport,
+            args.host,
+            args.port,
+            mount_path or "/",
+        )
         server.run(transport=args.transport, mount_path=mount_path)
     except KeyboardInterrupt:
         print("服务器已按 Ctrl+C 请求退出，正在清理资源...")
